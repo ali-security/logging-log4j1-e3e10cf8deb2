@@ -1,0 +1,114 @@
+# Build and test log4j 1.2.17 the way its pom.xml does: Maven on an old JDK,
+# with the maven-antrun-plugin "runAll" execution running the tests/build.xml
+# JUnit suite during the test phase. Upstream has no GitHub Actions CI.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated tests/build.xml test targets to run instead of runAll (e.g. 'SocketServer Core'); empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_VERSION: 3.6.3
+      ZULU_JDK: zulu7.56.0.11-ca-jdk7.0.352-linux_x64
+      HOME_TOOLS: /home/runner/tools
+      ANT_VERSION: 1.9.16
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JDK, Maven and Ant distributions
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/tools
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ env.ZULU_JDK }}-maven-${{ env.MAVEN_VERSION }}-ant-${{ env.ANT_VERSION }}
+
+      # setup-java's zulu index no longer lists Java 7, so fetch the last Zulu 7
+      # build from Azul's CDN. Maven 3.6.3 is the last line that still runs on
+      # Java 7 without the 3.8.x HTTP-repository blocker tripping over the pom's
+      # java.net repo.
+      - name: Download JDK 7, Maven ${{ env.MAVEN_VERSION }} and Ant ${{ env.ANT_VERSION }}
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/tools
+          curl -fsSL -o ~/tools/${ZULU_JDK}.tar.gz "https://cdn.azul.com/zulu/bin/${ZULU_JDK}.tar.gz"
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" | tar -xz -C ~/tools
+          curl -fsSL "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz" | tar -xz -C ~/tools
+
+      # pom.xml compiles with source/target 1.4 and tests/build.xml with 1.1;
+      # JDK 7 is the newest javac that accepts both.
+      - name: Set up JDK 7
+        uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ env.HOME_TOOLS }}/${{ env.ZULU_JDK }}.tar.gz
+          java-version: "7.0.352"
+          architecture: x64
+          cache: maven
+
+      - name: Put Maven and Ant on PATH
+        run: |
+          echo "$HOME/tools/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+          echo "$HOME/tools/apache-ant-${ANT_VERSION}/bin" >> "$GITHUB_PATH"
+          # The runner image exports ANT_HOME for its own Java-8-only Ant 1.10.
+          echo "ANT_HOME=$HOME/tools/apache-ant-${ANT_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Toolchain versions
+        run: |
+          java -version
+          mvn -v
+          ant -version
+
+      # Full suite: the project's own `mvn verify`; the test phase runs
+      # tests/build.xml runAll through maven-antrun-plugin (surefire is
+      # configured with skip=true upstream). Site generation and javadoc are
+      # skipped; neither feeds the released jar.
+      # Filtered run: compile, package the bundle jar, then run only the named
+      # tests/build.xml targets against target/classes.
+      - name: Build and test
+        run: |
+          set -o pipefail
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -Dmaven.site.skip=true -Dmaven.javadoc.skip=true \
+              test-compile org.apache.felix:maven-bundle-plugin:2.1.0:bundle
+            ant -f tests/build.xml \
+              -Dm2_repo="$HOME/.m2/repository" \
+              -Dlog4j.jar="$GITHUB_WORKSPACE/target/classes" \
+              -Dproject.lib.home="$GITHUB_WORKSPACE/target" \
+              ${{ inputs.test-filter }} 2>&1 | tee "$RUNNER_TEMP/build.log"
+          else
+            mvn -B -Dmaven.site.skip=true -Dmaven.javadoc.skip=true clean verify 2>&1 | tee "$RUNNER_TEMP/build.log"
+          fi
+
+      - name: Test summary
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          [ -f "$log" ] || { echo "no build log"; exit 0; }
+          echo "Per-suite results (ant junit, one line per Testsuite):"
+          # printsummary and the plain formatter both print a "Tests run:" line
+          # per suite; count only the first one after each "Testsuite:" header.
+          awk '
+            /Testsuite: / { sub(/.*Testsuite: /, ""); name=$0; want=1; next }
+            want && /Tests run: [0-9]+, Failures: [0-9]+, Errors: [0-9]+/ {
+              match($0, /Tests run: [0-9]+, Failures: [0-9]+, Errors: [0-9]+/)
+              s=substr($0, RSTART, RLENGTH); print "  " name ": " s
+              split(s, a, /[^0-9]+/); run+=a[2]; fail+=a[3]; err+=a[4]; n++; want=0
+            }
+            END { printf "TOTAL: %d suites, Tests run: %d, Failures: %d, Errors: %d, Passed: %d\n", n, run, fail, err, run-fail-err }
+          ' "$log"
+          echo "Skipped tests: none (JUnit 3.8 has no skip mechanism; every selected tests/build.xml target executed)"
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error

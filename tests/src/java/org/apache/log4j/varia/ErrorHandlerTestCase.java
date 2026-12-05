@@ -17,7 +17,9 @@
 
 package org.apache.log4j.varia;
 
+import junit.framework.Test;
 import junit.framework.TestCase;
+import junit.framework.TestSuite;
 import org.apache.log4j.Appender;
 import org.apache.log4j.Level;
 import org.apache.log4j.Logger;
@@ -51,6 +53,17 @@ public class ErrorHandlerTestCase extends TestCase {
 
   public ErrorHandlerTestCase(String name) {
     super(name);
+  }
+
+  /**
+   * test2 reads the output/temp file written by test1's FALLBACK appender,
+   * so pin the declaration order JDK 6 used; JDK 7+ reflection order is unspecified.
+   */
+  public static Test suite() {
+    TestSuite suite = new TestSuite();
+    suite.addTest(new ErrorHandlerTestCase("test1"));
+    suite.addTest(new ErrorHandlerTestCase("test2"));
+    return suite;
   }
 
   public void setUp() {
